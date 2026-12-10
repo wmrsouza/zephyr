@@ -6,7 +6,7 @@
 
 #define DT_DRV_COMPAT espressif_esp32_mspi
 
-/* ESP-IDF headers first to avoid the BIT() redefinition warning. */
+#include <hal/gpio_ll.h>
 #include <hal/spi_hal.h>
 #include <hal/spi_ll.h>
 #include <esp_attr.h>
@@ -16,6 +16,7 @@
 #include <zephyr/cache.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/pinctrl.h>
+#include <zephyr/drivers/pinctrl/pinctrl_esp32_common.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/interrupt_controller/intc_esp32.h>
@@ -81,22 +82,30 @@ static int mspi_mode_to_esp32(enum mspi_cpp_mode mode)
 	}
 }
 
-static bool io_mode_supported(enum mspi_io_mode io_mode)
+static bool io_mode_supported(const struct mspi_esp32_config *config, enum mspi_io_mode io_mode)
 {
 	switch (io_mode) {
 	case MSPI_IO_MODE_SINGLE:
-	case MSPI_IO_MODE_DUAL:
 	case MSPI_IO_MODE_DUAL_1_1_2:
 	case MSPI_IO_MODE_DUAL_1_2_2:
+		return true;
+	case MSPI_IO_MODE_DUAL:
+		/* Original ESP32 HAL only supports 1-line command phase. */
+		return !IS_ENABLED(CONFIG_SOC_SERIES_ESP32);
 	case MSPI_IO_MODE_QUAD:
+		/* ESP32 lacks multi-line command; ESP32-S2 SPI3 lacks WP/HD lines. */
+		return !IS_ENABLED(CONFIG_SOC_SERIES_ESP32) &&
+		       !(IS_ENABLED(CONFIG_SOC_SERIES_ESP32S2) && config->peripheral_id != 0U);
 	case MSPI_IO_MODE_QUAD_1_1_4:
 	case MSPI_IO_MODE_QUAD_1_4_4:
-		return true;
+		/* ESP32-S2 SPI3 has no WP/HD signals. */
+		return !(IS_ENABLED(CONFIG_SOC_SERIES_ESP32S2) && config->peripheral_id != 0U);
 #if SOC_SPI_SUPPORT_OCT
 	case MSPI_IO_MODE_OCTAL:
 	case MSPI_IO_MODE_OCTAL_1_1_8:
 	case MSPI_IO_MODE_OCTAL_1_8_8:
-		return true;
+		/* Only SPI2 (peripheral_id == 0) supports 8-line Octal mode. */
+		return config->peripheral_id == 0U;
 #endif
 	default:
 		return false;
@@ -114,6 +123,10 @@ static spi_line_mode_t get_spi_line_mode(enum mspi_io_mode io_mode)
 		line_mode.data_lines = 1;
 		break;
 	case MSPI_IO_MODE_DUAL:
+		line_mode.cmd_lines = 2;
+		line_mode.addr_lines = 2;
+		line_mode.data_lines = 2;
+		break;
 	case MSPI_IO_MODE_DUAL_1_1_2:
 		line_mode.cmd_lines = 1;
 		line_mode.addr_lines = 1;
@@ -125,6 +138,10 @@ static spi_line_mode_t get_spi_line_mode(enum mspi_io_mode io_mode)
 		line_mode.data_lines = 2;
 		break;
 	case MSPI_IO_MODE_QUAD:
+		line_mode.cmd_lines = 4;
+		line_mode.addr_lines = 4;
+		line_mode.data_lines = 4;
+		break;
 	case MSPI_IO_MODE_QUAD_1_1_4:
 		line_mode.cmd_lines = 1;
 		line_mode.addr_lines = 1;
@@ -136,6 +153,10 @@ static spi_line_mode_t get_spi_line_mode(enum mspi_io_mode io_mode)
 		line_mode.data_lines = 4;
 		break;
 	case MSPI_IO_MODE_OCTAL:
+		line_mode.cmd_lines = 8;
+		line_mode.addr_lines = 8;
+		line_mode.data_lines = 8;
+		break;
 	case MSPI_IO_MODE_OCTAL_1_1_8:
 		line_mode.cmd_lines = 1;
 		line_mode.addr_lines = 1;
@@ -722,9 +743,14 @@ static void transfer_reset(const struct device *dev)
 		waited_us += 10;
 	}
 
+	unsigned int key = irq_lock();
+
 	spi_ll_reset_register(config->peripheral_id + 1);
 	spi_hal_init(&data->hal, config->peripheral_id + 1);
 	spi_ll_enable_clock(config->peripheral_id + 1, true);
+	spi_ll_set_clk_source(config->spi, config->clock_source);
+	irq_unlock(key);
+
 	spi_ll_disable_int(config->spi);
 	spi_ll_clear_int_stat(config->spi);
 
@@ -929,8 +955,10 @@ static int IRAM_ATTR update_transfer_config(const struct device *dev)
 
 		hw->ctrl.d_pol = pol;
 		hw->ctrl.q_pol = pol;
+#ifndef CONFIG_SOC_SERIES_ESP32S2
 		hw->ctrl.hold_pol = pol;
 		hw->ctrl.wp_pol = pol;
+#endif
 	}
 #endif
 
@@ -1004,7 +1032,7 @@ static int dev_config_validate(const struct device *dev, const enum mspi_dev_cfg
 		return -ENOTSUP;
 	}
 
-	if ((mask & MSPI_DEVICE_CONFIG_IO_MODE) != 0 && !io_mode_supported(cfg->io_mode)) {
+	if ((mask & MSPI_DEVICE_CONFIG_IO_MODE) != 0 && !io_mode_supported(config, cfg->io_mode)) {
 		LOG_ERR("Unsupported I/O mode %d", cfg->io_mode);
 		return -ENOTSUP;
 	}
@@ -1379,6 +1407,62 @@ static int ce_configure(const struct device *dev)
 	return 0;
 }
 
+static int mspi_esp32_iomux_configure(const struct mspi_esp32_config *config)
+{
+	const spi_signal_conn_t *sig = &spi_periph_signal[config->peripheral_id + 1U];
+	const struct pinctrl_state *state = NULL;
+	int ret;
+
+	if (sig->func < 0) {
+		LOG_ERR("IO_MUX is not supported on SPI%u", config->peripheral_id + 2U);
+		return -ENOTSUP;
+	}
+
+	ret = pinctrl_lookup_state(config->pcfg, PINCTRL_STATE_DEFAULT, &state);
+	if (ret != 0) {
+		LOG_ERR("Failed to look up default pinctrl state: %d", ret);
+		return ret;
+	}
+
+	for (uint8_t i = 0U; i < state->pin_cnt; i++) {
+		uint32_t pin_mux = state->pins[i].pinmux;
+		uint32_t pin_num = ESP32_PIN_NUM(pin_mux);
+		uint32_t sig_in = ESP32_PIN_SIGI(pin_mux);
+		uint32_t sig_out = ESP32_PIN_SIGO(pin_mux);
+		uint8_t expected_pin = UINT8_MAX;
+
+		if (sig_out == sig->spiclk_out) {
+			expected_pin = sig->spiclk_iomux_pin;
+		} else if (sig_out == sig->spid_out || sig_in == sig->spid_in) {
+			expected_pin = sig->spid_iomux_pin;
+		} else if (sig_out == sig->spiq_out || sig_in == sig->spiq_in) {
+			expected_pin = sig->spiq_iomux_pin;
+		} else if (sig_out == sig->spiwp_out || sig_in == sig->spiwp_in) {
+			expected_pin = sig->spiwp_iomux_pin;
+		} else if (sig_out == sig->spihd_out || sig_in == sig->spihd_in) {
+			expected_pin = sig->spihd_iomux_pin;
+		} else if (sig_out == sig->spics_out[0]) {
+			expected_pin = sig->spics0_iomux_pin;
+		} else {
+			expected_pin = UINT8_MAX;
+		}
+
+		if (expected_pin == UINT8_MAX || pin_num != expected_pin) {
+			LOG_ERR("GPIO%u is not a native IO_MUX pin for SPI%u (expected GPIO%u)",
+				pin_num, config->peripheral_id + 2U, expected_pin);
+			return -EINVAL;
+		}
+	}
+
+	for (uint8_t i = 0U; i < state->pin_cnt; i++) {
+		uint32_t pin_num = ESP32_PIN_NUM(state->pins[i].pinmux);
+
+		gpio_ll_func_sel(&GPIO, pin_num, sig->func);
+	}
+
+	return 0;
+}
+
 static int mspi_esp32_config(const struct mspi_dt_spec *spec)
 {
 	const struct device *dev = spec->bus;
@@ -1412,6 +1496,13 @@ static int mspi_esp32_config(const struct mspi_dt_spec *spec)
 		return ret;
 	}
 
+	if (config->use_iomux) {
+		ret = mspi_esp32_iomux_configure(config);
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
 	if (!device_is_ready(config->clock_dev)) {
 		LOG_ERR("Clock device not ready");
 		return -ENODEV;
@@ -1422,8 +1513,14 @@ static int mspi_esp32_config(const struct mspi_dt_spec *spec)
 		return ret;
 	}
 
-	spi_hal_init(&data->hal, config->peripheral_id + 1);
-	spi_ll_enable_clock(config->peripheral_id + 1, true);
+	{
+		unsigned int key = irq_lock();
+
+		spi_hal_init(&data->hal, config->peripheral_id + 1);
+		spi_ll_enable_clock(config->peripheral_id + 1, true);
+		spi_ll_set_clk_source(config->spi, config->clock_source);
+		irq_unlock(key);
+	}
 
 	ret = esp_clk_tree_src_get_freq_hz(config->clock_source,
 					   ESP_CLK_TREE_SRC_FREQ_PRECISION_APPROX,
@@ -1591,7 +1688,7 @@ static DEVICE_API(mspi, mspi_esp32_api) = {
 		.mspi_config = MSPI_CONTROLLER_CONFIG(inst),                                       \
 		.clock_dev = DEVICE_DT_GET(DT_INST_CLOCKS_CTLR(inst)),                             \
 		.clock_subsys = (clock_control_subsys_t)DT_INST_CLOCKS_CELL(inst, offset),         \
-		.clock_source = DT_ENUM_IDX_OR(DT_DRV_INST(inst), clk_src, SPI_CLK_SRC_DEFAULT),   \
+		.clock_source = SPI_CLK_SRC_DEFAULT,                                               \
 		.dma_enabled = DT_INST_PROP_OR(inst, dma_enabled, false),                          \
 		.dma_host = DT_INST_PROP_OR(inst, dma_host, DT_INST_PROP(inst, peripheral_id)),    \
 		MSPI_DMA_CFG(inst)                                                                 \
@@ -1600,7 +1697,7 @@ static DEVICE_API(mspi, mspi_esp32_api) = {
 		.use_iomux = DT_INST_PROP_OR(inst, use_iomux, false),                              \
 		.duty_cycle = DT_INST_PROP(inst, duty_cycle),                                      \
 		.transfer_timeout = DT_INST_PROP(inst, transfer_timeout_ms),                       \
-		.input_delay_ns = 0,                                                               \
+		.input_delay_ns = DT_INST_PROP(inst, input_delay_ns),                              \
 	};                                                                                         \
                                                                                                    \
 	DEVICE_DT_INST_DEFINE(inst, mspi_esp32_init, NULL, &mspi_esp32_data_##inst,                \
